@@ -24,7 +24,19 @@ const (
 	LocalIndexer IndexerType = "local"
 	// TSDB indexer that writes Prometheus TSDB blocks to local directory
 	TSDBIndexer IndexerType = "tsdb"
+	// OpenMetricsIndexer writes metrics to a file in OpenMetrics text format
+	OpenMetricsIndexer IndexerType = "openmetrics"
 )
+
+// IndexerSupportsTarball maps each indexer type to whether it writes local files
+// and therefore supports tarball creation.
+var IndexerSupportsTarball = map[IndexerType]bool{
+	LocalIndexer:       true,
+	TSDBIndexer:        true,
+	OpenMetricsIndexer: true,
+	ElasticIndexer:     false,
+	OpenSearchIndexer:  false,
+}
 
 // Indexer interface
 type Indexer interface {

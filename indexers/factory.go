@@ -31,6 +31,8 @@ func NewIndexer(indexerConfig IndexerConfig) (*Indexer, error) {
 		indexer, err = NewOpenSearchIndexer(indexerConfig)
 	case TSDBIndexer:
 		indexer, err = NewTSDBIndexer(indexerConfig)
+	case OpenMetricsIndexer:
+		indexer, err = NewOpenMetricsIndexer(indexerConfig)
 	default:
 		return &indexer, fmt.Errorf("Indexer not found: %s", indexerConfig.Type)
 	}
