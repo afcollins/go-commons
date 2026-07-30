@@ -18,13 +18,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"time"
 
 	gokitlog "github.com/go-kit/log"
-	log "github.com/sirupsen/logrus"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/tsdb"
+	log "github.com/sirupsen/logrus"
 )
 
 // TSDB indexer creates native Prometheus TSDB blocks from indexed documents.
@@ -37,10 +38,15 @@ type TSDB struct {
 	metricsDirectory string
 }
 
-type tsdbSample struct {
-	labels    labels.Labels
-	timestamp int64
-	value     float64
+type TSDBSample struct {
+	Labels    labels.Labels
+	Timestamp int64
+	Value     float64
+}
+
+// TSDBSampleConvertible can be implemented by typed documents to bypass JSON serialization.
+type TSDBSampleConvertible interface {
+	ToTSDBSamples(metricName string) []TSDBSample
 }
 
 // Fields to skip when decomposing measurement documents into samples.
@@ -69,26 +75,46 @@ func (t *TSDB) Index(documents []interface{}, opts IndexingOpts) (string, error)
 		return "", fmt.Errorf("empty document list in %s", opts.MetricName)
 	}
 
-	var samples []tsdbSample
+	samples := make([]TSDBSample, 0, len(documents))
+	minTime := int64(math.MaxInt64)
+	maxTime := int64(math.MinInt64)
+
 	for _, doc := range documents {
-		jsonBytes, err := json.Marshal(doc)
-		if err != nil {
-			log.Warnf("TSDB indexer: error marshalling document: %v", err)
-			continue
+		var docSamples []TSDBSample
+
+		if conv, ok := doc.(TSDBSampleConvertible); ok {
+			docSamples = conv.ToTSDBSamples(opts.MetricName)
+		} else {
+			jsonBytes, err := json.Marshal(doc)
+			if err != nil {
+				log.Warnf("TSDB indexer: error marshalling document: %v", err)
+				continue
+			}
+			var docMap map[string]interface{}
+			if err := json.Unmarshal(jsonBytes, &docMap); err != nil {
+				log.Warnf("TSDB indexer: error unmarshalling document: %v", err)
+				continue
+			}
+			docSamples = extractSamples(docMap, opts)
 		}
-		var docMap map[string]interface{}
-		if err := json.Unmarshal(jsonBytes, &docMap); err != nil {
-			log.Warnf("TSDB indexer: error unmarshalling document: %v", err)
-			continue
+
+		for i := range docSamples {
+			ts := docSamples[i].Timestamp
+			if ts < minTime {
+				minTime = ts
+			}
+			if ts > maxTime {
+				maxTime = ts
+			}
 		}
-		samples = append(samples, extractSamples(docMap, opts)...)
+		samples = append(samples, docSamples...)
 	}
 
 	if len(samples) == 0 {
 		return "", fmt.Errorf("TSDB indexer: no valid samples for %s", opts.MetricName)
 	}
 
-	if err := t.writeBlock(samples); err != nil {
+	if err := t.writeBlock(samples, minTime, maxTime); err != nil {
 		return "", err
 	}
 
@@ -98,7 +124,7 @@ func (t *TSDB) Index(documents []interface{}, opts IndexingOpts) (string, error)
 // extractSamples converts a document map into one or more TSDB samples.
 // Prometheus-style docs (with "value" and optional "labels" map) produce a single sample.
 // Measurement-style docs produce one sample per numeric field.
-func extractSamples(doc map[string]interface{}, opts IndexingOpts) []tsdbSample {
+func extractSamples(doc map[string]interface{}, opts IndexingOpts) []TSDBSample {
 	ts := extractTimestamp(doc)
 	if ts == 0 {
 		return nil
@@ -135,7 +161,7 @@ func extractSamples(doc map[string]interface{}, opts IndexingOpts) []tsdbSample 
 }
 
 // promStyleSample creates a single TSDB sample from a prometheus-style document.
-func promStyleSample(metricName string, labelsMap map[string]interface{}, value float64, ts int64, doc map[string]interface{}) []tsdbSample {
+func promStyleSample(metricName string, labelsMap map[string]interface{}, value float64, ts int64, doc map[string]interface{}) []TSDBSample {
 	b := labels.NewBuilder(labels.EmptyLabels())
 	b.Set(labels.MetricName, metricName)
 	for k, v := range labelsMap {
@@ -149,17 +175,17 @@ func promStyleSample(metricName string, labelsMap map[string]interface{}, value 
 	if jobName, ok := doc["jobName"].(string); ok && jobName != "" {
 		b.Set("job_name", jobName)
 	}
-	return []tsdbSample{{
-		labels:    b.Labels(),
-		timestamp: ts,
-		value:     value,
+	return []TSDBSample{{
+		Labels:    b.Labels(),
+		Timestamp: ts,
+		Value:     value,
 	}}
 }
 
 // measurementSamples decomposes a measurement document into multiple TSDB samples.
 // Each numeric field becomes a separate sample with a "field" label identifying it.
 // All string fields become labels on every sample.
-func measurementSamples(metricName string, ts int64, doc map[string]interface{}) []tsdbSample {
+func measurementSamples(metricName string, ts int64, doc map[string]interface{}) []TSDBSample {
 	stringFields := map[string]string{}
 	numericFields := map[string]float64{}
 
@@ -181,7 +207,7 @@ func measurementSamples(metricName string, ts int64, doc map[string]interface{})
 		return nil
 	}
 
-	var samples []tsdbSample
+	var samples []TSDBSample
 	for field, value := range numericFields {
 		b := labels.NewBuilder(labels.EmptyLabels())
 		b.Set(labels.MetricName, metricName)
@@ -189,28 +215,17 @@ func measurementSamples(metricName string, ts int64, doc map[string]interface{})
 		for k, v := range stringFields {
 			b.Set(k, v)
 		}
-		samples = append(samples, tsdbSample{
-			labels:    b.Labels(),
-			timestamp: ts,
-			value:     value,
+		samples = append(samples, TSDBSample{
+			Labels:    b.Labels(),
+			Timestamp: ts,
+			Value:     value,
 		})
 	}
 	return samples
 }
 
 // writeBlock writes all samples as a single TSDB block to the metrics directory.
-func (t *TSDB) writeBlock(samples []tsdbSample) error {
-	minTime := samples[0].timestamp
-	maxTime := samples[0].timestamp
-	for _, s := range samples[1:] {
-		if s.timestamp < minTime {
-			minTime = s.timestamp
-		}
-		if s.timestamp > maxTime {
-			maxTime = s.timestamp
-		}
-	}
-
+func (t *TSDB) writeBlock(samples []TSDBSample, minTime, maxTime int64) error {
 	blockDuration := maxTime - minTime + 1
 	if blockDuration < tsdb.DefaultBlockDuration {
 		blockDuration = tsdb.DefaultBlockDuration
@@ -228,7 +243,7 @@ func (t *TSDB) writeBlock(samples []tsdbSample) error {
 
 	app := w.Appender(context.Background())
 	for _, s := range samples {
-		if _, err := app.Append(0, s.labels, s.timestamp, s.value); err != nil {
+		if _, err := app.Append(0, s.Labels, s.Timestamp, s.Value); err != nil {
 			log.Infof("TSDB indexer: error appending sample: %v", err)
 		}
 	}

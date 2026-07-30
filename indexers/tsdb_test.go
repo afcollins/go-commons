@@ -186,7 +186,7 @@ var _ = Describe("Tests for tsdb.go", func() {
 			}
 			samples := extractSamples(doc, IndexingOpts{MetricName: "myMetric"})
 			Expect(samples).To(HaveLen(1))
-			Expect(samples[0].labels.Get("__name__")).To(Equal("myMetric"))
+			Expect(samples[0].Labels.Get("__name__")).To(Equal("myMetric"))
 		})
 
 		It("handles prom-style docs with value but no labels", func() {
@@ -199,10 +199,10 @@ var _ = Describe("Tests for tsdb.go", func() {
 			}
 			samples := extractSamples(doc, IndexingOpts{MetricName: "simpleMetric"})
 			Expect(samples).To(HaveLen(1))
-			Expect(samples[0].labels.Get("__name__")).To(Equal("simpleMetric"))
-			Expect(samples[0].value).To(Equal(42.5))
-			Expect(samples[0].labels.Get("uuid")).To(Equal("test-uuid"))
-			Expect(samples[0].labels.Get("job_name")).To(Equal("test-job"))
+			Expect(samples[0].Labels.Get("__name__")).To(Equal("simpleMetric"))
+			Expect(samples[0].Value).To(Equal(42.5))
+			Expect(samples[0].Labels.Get("uuid")).To(Equal("test-uuid"))
+			Expect(samples[0].Labels.Get("job_name")).To(Equal("test-job"))
 		})
 
 		It("sets field label for measurement-style docs", func() {
@@ -214,10 +214,10 @@ var _ = Describe("Tests for tsdb.go", func() {
 			}
 			samples := extractSamples(doc, IndexingOpts{MetricName: "podLatency"})
 			Expect(samples).To(HaveLen(1))
-			Expect(samples[0].labels.Get("__name__")).To(Equal("podLatency"))
-			Expect(samples[0].labels.Get("field")).To(Equal("schedulingLatency"))
-			Expect(samples[0].labels.Get("namespace")).To(Equal("default"))
-			Expect(samples[0].value).To(Equal(100.0))
+			Expect(samples[0].Labels.Get("__name__")).To(Equal("podLatency"))
+			Expect(samples[0].Labels.Get("field")).To(Equal("schedulingLatency"))
+			Expect(samples[0].Labels.Get("namespace")).To(Equal("default"))
+			Expect(samples[0].Value).To(Equal(100.0))
 		})
 
 		It("carries string fields as labels on measurement samples", func() {
@@ -233,9 +233,9 @@ var _ = Describe("Tests for tsdb.go", func() {
 			samples := extractSamples(doc, IndexingOpts{MetricName: "quantiles"})
 			Expect(samples).To(HaveLen(2))
 			for _, s := range samples {
-				Expect(s.labels.Get("quantileName")).To(Equal("Ready"))
-				Expect(s.labels.Get("uuid")).To(Equal("abc"))
-				Expect(s.labels.Get("jobName")).To(Equal("test"))
+				Expect(s.Labels.Get("quantileName")).To(Equal("Ready"))
+				Expect(s.Labels.Get("uuid")).To(Equal("abc"))
+				Expect(s.Labels.Get("jobName")).To(Equal("test"))
 			}
 		})
 	})
