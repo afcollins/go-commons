@@ -18,7 +18,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"os"
 	"time"
 
@@ -69,15 +68,24 @@ func NewTSDBIndexer(indexerConfig IndexerConfig) (*TSDB, error) {
 	}, nil
 }
 
-// Index converts documents to TSDB samples and writes them as a TSDB block.
+// Index converts documents to TSDB samples and streams them directly to a TSDB block.
 func (t *TSDB) Index(documents []interface{}, opts IndexingOpts) (string, error) {
 	if len(documents) == 0 {
 		return "", fmt.Errorf("empty document list in %s", opts.MetricName)
 	}
 
-	samples := make([]TSDBSample, 0, len(documents))
-	minTime := int64(math.MaxInt64)
-	maxTime := int64(math.MinInt64)
+	w, err := tsdb.NewBlockWriter(gokitlog.NewNopLogger(), t.metricsDirectory, tsdb.DefaultBlockDuration)
+	if err != nil {
+		return "", fmt.Errorf("error creating TSDB block writer: %v", err)
+	}
+	defer func() {
+		if closeErr := w.Close(); closeErr != nil {
+			log.Infof("TSDB indexer: error closing block writer: %v", closeErr)
+		}
+	}()
+
+	app := w.Appender(context.Background())
+	sampleCount := 0
 
 	for _, doc := range documents {
 		var docSamples []TSDBSample
@@ -98,27 +106,36 @@ func (t *TSDB) Index(documents []interface{}, opts IndexingOpts) (string, error)
 			docSamples = extractSamples(docMap, opts)
 		}
 
-		for i := range docSamples {
-			ts := docSamples[i].Timestamp
-			if ts < minTime {
-				minTime = ts
-			}
-			if ts > maxTime {
-				maxTime = ts
+		appendingErrs := 0
+		var oneAppendingErr error
+		for _, s := range docSamples {
+			if _, err := app.Append(0, s.Labels, s.Timestamp, s.Value); err != nil {
+				log.Debugf("TSDB indexer: error appending sample: %v", err)
+				appendingErrs++
+				oneAppendingErr = err
 			}
 		}
-		samples = append(samples, docSamples...)
+		if oneAppendingErr != nil {
+			log.Infof("TSDB indexer: %d errors appending sample: %v", appendingErrs, oneAppendingErr)
+		}
+		sampleCount += len(docSamples)
 	}
 
-	if len(samples) == 0 {
+	if sampleCount == 0 {
 		return "", fmt.Errorf("TSDB indexer: no valid samples for %s", opts.MetricName)
 	}
 
-	if err := t.writeBlock(samples, minTime, maxTime); err != nil {
-		return "", err
+	if err := app.Commit(); err != nil {
+		return "", fmt.Errorf("error committing TSDB samples: %v", err)
 	}
 
-	return fmt.Sprintf("TSDB indexer: wrote block with %d samples for %s", len(samples), opts.MetricName), nil
+	blockID, err := w.Flush(context.Background())
+	if err != nil {
+		return "", fmt.Errorf("error flushing TSDB block: %v", err)
+	}
+
+	log.Infof("TSDB indexer: created block %s with %d samples", blockID, sampleCount)
+	return fmt.Sprintf("TSDB indexer: wrote block with %d samples for %s", sampleCount, opts.MetricName), nil
 }
 
 // extractSamples converts a document map into one or more TSDB samples.
@@ -222,43 +239,6 @@ func measurementSamples(metricName string, ts int64, doc map[string]interface{})
 		})
 	}
 	return samples
-}
-
-// writeBlock writes all samples as a single TSDB block to the metrics directory.
-func (t *TSDB) writeBlock(samples []TSDBSample, minTime, maxTime int64) error {
-	blockDuration := maxTime - minTime + 1
-	if blockDuration < tsdb.DefaultBlockDuration {
-		blockDuration = tsdb.DefaultBlockDuration
-	}
-
-	w, err := tsdb.NewBlockWriter(gokitlog.NewNopLogger(), t.metricsDirectory, blockDuration)
-	if err != nil {
-		return fmt.Errorf("error creating TSDB block writer: %v", err)
-	}
-	defer func() {
-		if closeErr := w.Close(); closeErr != nil {
-			log.Infof("TSDB indexer: error closing block writer: %v", closeErr)
-		}
-	}()
-
-	app := w.Appender(context.Background())
-	for _, s := range samples {
-		if _, err := app.Append(0, s.Labels, s.Timestamp, s.Value); err != nil {
-			log.Infof("TSDB indexer: error appending sample: %v", err)
-		}
-	}
-
-	if err := app.Commit(); err != nil {
-		return fmt.Errorf("error committing TSDB samples: %v", err)
-	}
-
-	blockID, err := w.Flush(context.Background())
-	if err != nil {
-		return fmt.Errorf("error flushing TSDB block: %v", err)
-	}
-
-	log.Infof("TSDB indexer: created block %s with %d samples", blockID, len(samples))
-	return nil
 }
 
 // extractTimestamp parses the "timestamp" field from a document map.
