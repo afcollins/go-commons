@@ -23,6 +23,7 @@ import (
 
 	gokitlog "github.com/go-kit/log"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
 	log "github.com/sirupsen/logrus"
 )
@@ -68,24 +69,28 @@ func NewTSDBIndexer(indexerConfig IndexerConfig) (*TSDB, error) {
 	}, nil
 }
 
-// Index converts documents to TSDB samples and streams them directly to a TSDB block.
+type blockWindow struct {
+	writer      *tsdb.BlockWriter
+	appender    storage.Appender
+	sampleCount int
+}
+
+// Index converts documents to TSDB samples and streams them into 2h TSDB blocks.
 func (t *TSDB) Index(documents []interface{}, opts IndexingOpts) (string, error) {
 	if len(documents) == 0 {
 		return "", fmt.Errorf("empty document list in %s", opts.MetricName)
 	}
 
-	w, err := tsdb.NewBlockWriter(gokitlog.NewNopLogger(), t.metricsDirectory, tsdb.DefaultBlockDuration)
-	if err != nil {
-		return "", fmt.Errorf("error creating TSDB block writer: %v", err)
-	}
+	windows := make(map[int64]*blockWindow)
+	totalSamples := 0
+
 	defer func() {
-		if closeErr := w.Close(); closeErr != nil {
-			log.Infof("TSDB indexer: error closing block writer: %v", closeErr)
+		for _, bw := range windows {
+			if closeErr := bw.writer.Close(); closeErr != nil {
+				log.Infof("TSDB indexer: error closing block writer: %v", closeErr)
+			}
 		}
 	}()
-
-	app := w.Appender(context.Background())
-	sampleCount := 0
 
 	for _, doc := range documents {
 		var docSamples []TSDBSample
@@ -109,33 +114,48 @@ func (t *TSDB) Index(documents []interface{}, opts IndexingOpts) (string, error)
 		appendingErrs := 0
 		var oneAppendingErr error
 		for _, s := range docSamples {
-			if _, err := app.Append(0, s.Labels, s.Timestamp, s.Value); err != nil {
+			windowKey := s.Timestamp - (s.Timestamp % tsdb.DefaultBlockDuration)
+			bw, exists := windows[windowKey]
+			if !exists {
+				w, err := tsdb.NewBlockWriter(gokitlog.NewNopLogger(), t.metricsDirectory, tsdb.DefaultBlockDuration)
+				if err != nil {
+					return "", fmt.Errorf("error creating TSDB block writer: %v", err)
+				}
+				bw = &blockWindow{
+					writer:   w,
+					appender: w.Appender(context.Background()),
+				}
+				windows[windowKey] = bw
+			}
+			if _, err := bw.appender.Append(0, s.Labels, s.Timestamp, s.Value); err != nil {
 				log.Debugf("TSDB indexer: error appending sample: %v", err)
 				appendingErrs++
 				oneAppendingErr = err
 			}
+			bw.sampleCount++
 		}
 		if oneAppendingErr != nil {
 			log.Infof("TSDB indexer: %d errors appending sample: %v", appendingErrs, oneAppendingErr)
 		}
-		sampleCount += len(docSamples)
+		totalSamples += len(docSamples)
 	}
 
-	if sampleCount == 0 {
+	if totalSamples == 0 {
 		return "", fmt.Errorf("TSDB indexer: no valid samples for %s", opts.MetricName)
 	}
 
-	if err := app.Commit(); err != nil {
-		return "", fmt.Errorf("error committing TSDB samples: %v", err)
+	for windowKey, bw := range windows {
+		if err := bw.appender.Commit(); err != nil {
+			return "", fmt.Errorf("error committing TSDB samples: %v", err)
+		}
+		blockID, err := bw.writer.Flush(context.Background())
+		if err != nil {
+			return "", fmt.Errorf("error flushing TSDB block: %v", err)
+		}
+		log.Infof("TSDB indexer: created block %s with %d samples (window %d)", blockID, bw.sampleCount, windowKey)
 	}
 
-	blockID, err := w.Flush(context.Background())
-	if err != nil {
-		return "", fmt.Errorf("error flushing TSDB block: %v", err)
-	}
-
-	log.Infof("TSDB indexer: created block %s with %d samples", blockID, sampleCount)
-	return fmt.Sprintf("TSDB indexer: wrote block with %d samples for %s", sampleCount, opts.MetricName), nil
+	return fmt.Sprintf("TSDB indexer: wrote %d blocks with %d total samples for %s", len(windows), totalSamples, opts.MetricName), nil
 }
 
 // extractSamples converts a document map into one or more TSDB samples.

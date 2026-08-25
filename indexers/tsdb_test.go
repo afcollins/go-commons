@@ -9,6 +9,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/prometheus/prometheus/model/labels"
 )
 
 var _ = Describe("Tests for tsdb.go", func() {
@@ -77,7 +78,7 @@ var _ = Describe("Tests for tsdb.go", func() {
 			}
 			resp, err := indexer.Index(docs, IndexingOpts{MetricName: "cpuUsage"})
 			Expect(err).To(BeNil())
-			Expect(resp).To(ContainSubstring("wrote block with 2 samples"))
+			Expect(resp).To(ContainSubstring("2 total samples for"))
 
 			// Verify a TSDB block directory was created
 			verifyBlockExists(dir)
@@ -134,7 +135,7 @@ var _ = Describe("Tests for tsdb.go", func() {
 			resp, err := indexer.Index(docs, IndexingOpts{MetricName: "podLatencyMeasurement"})
 			Expect(err).To(BeNil())
 			// 4 latency fields + jobIteration-like fields if any
-			Expect(resp).To(ContainSubstring("wrote block with"))
+			Expect(resp).To(ContainSubstring("total samples for"))
 			verifyBlockExists(dir)
 		})
 
@@ -158,7 +159,7 @@ var _ = Describe("Tests for tsdb.go", func() {
 			resp, err := indexer.Index(docs, IndexingOpts{MetricName: "podLatencyQuantilesMeasurement"})
 			Expect(err).To(BeNil())
 			// 6 numeric fields: P99, P95, P50, min, max, avg
-			Expect(resp).To(ContainSubstring("wrote block with 6 samples"))
+			Expect(resp).To(ContainSubstring("6 total samples for"))
 			verifyBlockExists(dir)
 		})
 
@@ -240,6 +241,121 @@ var _ = Describe("Tests for tsdb.go", func() {
 		})
 	})
 
+	Context("Index() with TSDBSampleConvertible fast path", func() {
+		var indexer *TSDB
+		var dir string
+
+		BeforeEach(func() {
+			dir = filepath.Join(os.TempDir(), "tsdb-test-convertible")
+			var err error
+			indexer, err = NewTSDBIndexer(IndexerConfig{
+				Type:             TSDBIndexer,
+				MetricsDirectory: dir,
+			})
+			Expect(err).To(BeNil())
+		})
+
+		AfterEach(func() {
+			Expect(os.RemoveAll(dir)).To(Succeed())
+		})
+
+		It("indexes documents implementing TSDBSampleConvertible", func() {
+			now := time.Now().UTC()
+			docs := []interface{}{
+				&testConvertibleDoc{
+					ts:    now.UnixMilli(),
+					value: 99.9,
+					name:  "fastMetric",
+					tags:  map[string]string{"host": "node1"},
+				},
+				&testConvertibleDoc{
+					ts:    now.Add(10 * time.Second).UnixMilli(),
+					value: 100.1,
+					name:  "fastMetric",
+					tags:  map[string]string{"host": "node2"},
+				},
+			}
+			resp, err := indexer.Index(docs, IndexingOpts{MetricName: "fastMetric"})
+			Expect(err).To(BeNil())
+			Expect(resp).To(ContainSubstring("2 total samples for"))
+			verifyBlockExists(dir)
+		})
+
+		It("mixes convertible and non-convertible documents", func() {
+			now := time.Now().UTC()
+			docs := []interface{}{
+				&testConvertibleDoc{
+					ts:    now.UnixMilli(),
+					value: 1.0,
+					name:  "mixedMetric",
+					tags:  map[string]string{},
+				},
+				map[string]interface{}{
+					"timestamp": now.Add(5 * time.Second).Format(time.RFC3339Nano),
+					"value":     2.0,
+					"labels":    map[string]interface{}{},
+				},
+			}
+			resp, err := indexer.Index(docs, IndexingOpts{MetricName: "mixedMetric"})
+			Expect(err).To(BeNil())
+			Expect(resp).To(ContainSubstring("2 total samples for"))
+			verifyBlockExists(dir)
+		})
+	})
+
+	Context("Index() with multiple 2h time windows", func() {
+		var indexer *TSDB
+		var dir string
+
+		BeforeEach(func() {
+			dir = filepath.Join(os.TempDir(), "tsdb-test-multiwindow")
+			var err error
+			indexer, err = NewTSDBIndexer(IndexerConfig{
+				Type:             TSDBIndexer,
+				MetricsDirectory: dir,
+			})
+			Expect(err).To(BeNil())
+		})
+
+		AfterEach(func() {
+			Expect(os.RemoveAll(dir)).To(Succeed())
+		})
+
+		It("creates separate blocks for different 2h windows", func() {
+			t1 := time.Date(2025, 6, 15, 10, 0, 0, 0, time.UTC)
+			t2 := t1.Add(3 * time.Hour)
+			docs := []interface{}{
+				map[string]interface{}{
+					"timestamp": t1.Format(time.RFC3339Nano),
+					"value":     1.0,
+					"labels":    map[string]interface{}{},
+				},
+				map[string]interface{}{
+					"timestamp": t2.Format(time.RFC3339Nano),
+					"value":     2.0,
+					"labels":    map[string]interface{}{},
+				},
+			}
+			resp, err := indexer.Index(docs, IndexingOpts{MetricName: "multiWindow"})
+			Expect(err).To(BeNil())
+			Expect(resp).To(ContainSubstring("2 blocks"))
+
+			// Count block directories
+			entries, err := os.ReadDir(dir)
+			Expect(err).To(BeNil())
+			blockCount := 0
+			for _, entry := range entries {
+				if entry.IsDir() {
+					metaPath := filepath.Join(dir, entry.Name(), "meta.json")
+					if _, err := os.Stat(metaPath); err == nil {
+						blockCount++
+					}
+				}
+			}
+			Expect(blockCount).To(Equal(2))
+		})
+	})
+
 	Context("Factory integration", func() {
 		It("NewIndexer creates TSDB indexer", func() {
 			dir := filepath.Join(os.TempDir(), "tsdb-test-factory")
@@ -258,6 +374,26 @@ var _ = Describe("Tests for tsdb.go", func() {
 		})
 	})
 })
+
+type testConvertibleDoc struct {
+	ts    int64
+	value float64
+	name  string
+	tags  map[string]string
+}
+
+func (d *testConvertibleDoc) ToTSDBSamples(metricName string) []TSDBSample {
+	b := labels.NewBuilder(labels.EmptyLabels())
+	b.Set(labels.MetricName, metricName)
+	for k, v := range d.tags {
+		b.Set(k, v)
+	}
+	return []TSDBSample{{
+		Labels:    b.Labels(),
+		Timestamp: d.ts,
+		Value:     d.value,
+	}}
+}
 
 func verifyBlockExists(dir string) {
 	entries, err := os.ReadDir(dir)
