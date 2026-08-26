@@ -92,6 +92,8 @@ func (t *TSDB) Index(documents []interface{}, opts IndexingOpts) (string, error)
 		}
 	}()
 
+	appendingErrs := 0
+	var oneAppendingErr error
 	for _, doc := range documents {
 		var docSamples []TSDBSample
 
@@ -111,8 +113,6 @@ func (t *TSDB) Index(documents []interface{}, opts IndexingOpts) (string, error)
 			docSamples = extractSamples(docMap, opts)
 		}
 
-		appendingErrs := 0
-		var oneAppendingErr error
 		for _, s := range docSamples {
 			windowKey := s.Timestamp - (s.Timestamp % tsdb.DefaultBlockDuration)
 			bw, exists := windows[windowKey]
@@ -134,12 +134,11 @@ func (t *TSDB) Index(documents []interface{}, opts IndexingOpts) (string, error)
 			}
 			bw.sampleCount++
 		}
-		if oneAppendingErr != nil {
-			log.Infof("TSDB indexer: %d errors appending sample: %v", appendingErrs, oneAppendingErr)
-		}
 		totalSamples += len(docSamples)
 	}
-
+	if oneAppendingErr != nil {
+		log.Debugf("TSDB indexer: %d errors appending sample: %v", appendingErrs, oneAppendingErr)
+	}
 	if totalSamples == 0 {
 		return "", fmt.Errorf("TSDB indexer: no valid samples for %s", opts.MetricName)
 	}
